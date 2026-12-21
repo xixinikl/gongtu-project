@@ -490,6 +490,8 @@
       followupSending: false,
       followupMessage: "",
       recommendations: [],
+      longTerm: null,
+      longTermFor: null,
       recommendationsLoading: false,
       vocabCache: new Map()
     };
@@ -771,6 +773,30 @@
       `).join("");
     }
 
+    function longTermHtml() {
+      const data = state.longTerm;
+      if (!data) return `<div class="review-item">正在汇总你所有已交卷练习…</div>`;
+      if (!data.weak_points.length) return `<div class="review-item">目前共 ${data.evidence_count} 道作答记录，还没有反复出错的点（同一类至少错 2 次才会判定为薄弱）。继续练习后这里会更准。</div>`;
+      const points = data.weak_points.map((item) => `${escapeHtml(item.tag)}（${item.total} 次错 ${item.wrong} 次）`).join("、");
+      return `<div class="review-item"><b>跨 ${data.evidence_count} 道题的长期薄弱点</b><p class="small">${points}。做错时只统计你实际选中的那个选项踩了什么陷阱，越近的记录权重越大。</p></div>` +
+        data.items.map((item) => `
+        <div class="review-item">
+          <b>${escapeHtml(item.set_label)} · 第 ${item.question_no} 题 · ${escapeHtml(item.question_type)}</b>
+          <p>${escapeHtml(item.content.prompt)}</p>
+          <p class="small">${escapeHtml(item.reason)}</p>
+          <button data-start-recommendation="${escapeHtml(item.question_id)}" data-set-id="${escapeHtml(item.set_id)}">开始强化</button>
+        </div>`).join("");
+    }
+
+    async function fetchLongTerm() {
+      try {
+        state.longTerm = await apiFetch("/api/verbal-reading/recommendations?limit=5");
+      } catch (_) {
+        state.longTerm = { evidence_count: 0, weak_points: [], items: [] };
+      }
+      renderReport();
+    }
+
     async function fetchRecommendations() {
       if (state.session?.ai_status !== "completed" || state.recommendationsLoading) return;
       state.recommendationsLoading = true;
@@ -1043,6 +1069,11 @@
     }
 
     function renderReport() {
+      if (state.longTermFor !== state.sessionId) {
+        state.longTermFor = state.sessionId;
+        state.longTerm = null;
+        void fetchLongTerm();
+      }
       const total = state.questions.length;
       const correctItems = state.questions.filter(isCorrect);
       const wrongItems = state.questions.filter((q) => !isCorrect(q));
@@ -1109,6 +1140,9 @@
 
         <h3>同类原题强化</h3>
         <div class="review-list">${recommendationsHtml()}</div>
+
+        <h3>按长期记录推荐（不需要 AI）</h3>
+        <div class="review-list">${longTermHtml()}</div>
 
         <h3>题型表现</h3>
         <div class="review-list">
