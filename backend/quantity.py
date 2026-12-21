@@ -23,6 +23,7 @@ from pydantic import BaseModel, Field, model_validator
 
 from auth import require_user
 from database import get_db
+from quantity_recommender import Attempt, recommend
 
 router = APIRouter(prefix="/api/quantity", tags=["quantity"])
 
@@ -95,6 +96,7 @@ class SessionSubmitIn(BaseModel):
 
 class SingleSessionCreateIn(BaseModel):
     topic: str | None = Field(default=None, min_length=1, max_length=80)
+    question_id: str | None = Field(default=None, min_length=1, max_length=120)
 
 
 class SingleSessionSubmitIn(BaseModel):
@@ -469,12 +471,19 @@ def create_single_session(
     body: SingleSessionCreateIn, user: dict = Depends(require_user)
 ):
     bank = _bank_or_unavailable()
-    candidates = [
-        question
-        for question in bank["by_id"].values()
-        if body.topic is None
-        or _canonical_topic(question.get("tags", {}).get("primary_topic")) == body.topic
-    ]
+    if body.question_id is not None:
+        # 推荐列表点进来的指定题目：允许重做（错题复习需要再次作答同一题）
+        picked = bank["by_id"].get(body.question_id)
+        if not picked:
+            raise HTTPException(status_code=404, detail="Quantity question not found")
+        candidates = [picked]
+    else:
+        candidates = [
+            question
+            for question in bank["by_id"].values()
+            if body.topic is None
+            or _canonical_topic(question.get("tags", {}).get("primary_topic")) == body.topic
+        ]
     if not candidates:
         raise HTTPException(status_code=404, detail="Quantity topic not found")
     rank = {"must_do": 0, "can_do": 1, "skip_first": 2}
@@ -716,6 +725,66 @@ def review_summary(user: dict = Depends(require_user)):
         "recommendation": recommendation,
         "timeline": timeline[:16],
     }
+
+
+def _parse_time(value: str | None) -> datetime:
+    try:
+        parsed = datetime.fromisoformat(str(value))
+    except (TypeError, ValueError):
+        return datetime.now(timezone.utc)
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def _user_attempts(conn: sqlite3.Connection, user_id: int) -> list[Attempt]:
+    """汇总当前用户的全部作答证据：单题诊断 + 已交卷套题的逐题记录。"""
+    attempts = [
+        Attempt(
+            question_id=row["question_id"],
+            correct=bool(row["is_correct"]),
+            elapsed_ms=row["elapsed_ms"] or 0,
+            answered_at=_parse_time(row["submitted_at"] or row["updated_at"]),
+            stuck_step=row["stuck_step"],
+        )
+        for row in conn.execute(
+            """SELECT question_id,is_correct,elapsed_ms,submitted_at,updated_at,stuck_step
+               FROM quantity_single_sessions WHERE user_id=? AND status='submitted'""",
+            (user_id,),
+        ).fetchall()
+    ]
+    attempts += [
+        Attempt(
+            question_id=row["question_id"],
+            correct=None if row["is_skipped"] else bool(row["is_correct"]),
+            elapsed_ms=row["elapsed_ms"] or 0,
+            answered_at=_parse_time(row["submitted_at"] or row["answered_at"]),
+            stuck_step=row["stuck_step"],
+        )
+        for row in conn.execute(
+            """SELECT i.question_id,i.is_correct,i.is_skipped,i.elapsed_ms,i.answered_at,
+                      i.stuck_step,s.submitted_at
+               FROM quantity_attempt_items i
+               JOIN quantity_practice_sessions s ON s.id=i.session_id
+               WHERE s.user_id=? AND s.status='submitted'""",
+            (user_id,),
+        ).fetchall()
+    ]
+    return attempts
+
+
+@router.get("/recommendations")
+def get_recommendations(limit: int = 5, user: dict = Depends(require_user)):
+    """按当前登录用户的真实作答记录推荐下一组题（用户只取自 JWT）。"""
+    limit = max(1, min(limit, 10))
+    with get_db() as conn:
+        _ensure_tables(conn)
+        attempts = _user_attempts(conn, user["user_id"])
+    return recommend(
+        _bank_or_unavailable()["by_id"],
+        attempts,
+        lambda question: _canonical_topic(question.get("tags", {}).get("primary_topic")),
+        datetime.now(timezone.utc),
+        limit=limit,
+    )
 
 
 @router.get("/sets/{set_no}/questions")
