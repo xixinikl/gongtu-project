@@ -242,7 +242,7 @@ function cannotLabelIsAvoided(label, actual) {
   if (label.includes("圆") || label.includes("椭圆") || label.includes("曲边") || label.includes("任意曲边")) {
     return !(actual.includes("圆") || actual.includes("椭圆") || actual.includes("曲边") || actual.includes("弧"));
   }
-  if (label === "无曲线多边形") return actual.includes("曲边") || actual.includes("弧") || actual.includes("圆");
+  if (label === "四边以上无曲线图形") return actual.includes("曲边") || actual.includes("弧") || actual.includes("圆");
   return actual !== label;
 }
 

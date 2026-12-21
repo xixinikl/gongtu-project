@@ -495,7 +495,7 @@ svg .curve { fill: none; stroke: #d85418; stroke-width: 5; stroke-linecap: round
 svg .nope { stroke: #b64a42; stroke-width: 8; stroke-linecap: round; }
 svg .impossible-shape { opacity: 0.76; }
 
-@media (max-width: 1160px) {
+@media (max-width: 1340px) {
   .foundation-shell { grid-template-columns: minmax(240px, 0.75fr) minmax(480px, 1.25fr); }
   .demo-panel { grid-column: 1 / -1; }
   .demo-stage-3d { grid-template-columns: minmax(320px, 1fr) 210px; }

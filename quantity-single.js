@@ -67,8 +67,10 @@
   async function start(){
     try{
       const topic=$('topic').value||null;
-      const session=await api('/api/quantity/single-sessions',{method:'POST',body:JSON.stringify({topic})});
+      const questionId=new URLSearchParams(location.search).get('question');
+      const session=await api('/api/quantity/single-sessions',{method:'POST',body:JSON.stringify(questionId?{question_id:questionId}:{topic})});
       const url=new URL(location.href);
+      url.searchParams.delete('question');
       url.searchParams.set('session',session.id);
       history.replaceState(null,'',url);
       render(session);
@@ -100,7 +102,7 @@
     $('options').querySelectorAll('button').forEach(button=>button.disabled=true);
     $('result').hidden=false;
     $('result').className='q-result '+(session.is_correct?'correct':'wrong');
-    $('result').innerHTML=`<h3>${session.is_correct?'这题做对了':'这题需要复盘'} · 你的答案 ${esc(session.final_answer)} / 正确答案 ${esc(q.answer)}</h3><p><strong>建议方法：</strong>${esc((q.methods||[]).join('、')||'按原题解析步骤核对')}</p><div class="q-analysis">${esc(q.analysis||'本题暂无文字解析。')}</div><div class="q-actions"><a class="q-btn" href="/quantity-single.html?topic=${encodeURIComponent(session.topic)}">再练一道同题型</a><a class="q-btn secondary" href="/quantity-review.html">查看下一步</a></div>`;
+    $('result').innerHTML=`<h3>${session.is_correct?'这题做对了':'这题需要复盘'} · 你的答案 ${esc(session.final_answer)} / 正确答案 ${esc(q.answer)}</h3><p><strong>建议方法：</strong>${esc((q.methods||[]).join('、')||'按原题解析步骤核对')}</p><div class="q-analysis">${esc(q.analysis||'本题暂无文字解析。')}</div><div class="q-actions"><a class="q-btn" href="/quantity-single.html?topic=${encodeURIComponent(session.topic)}">再练一道同题型</a><a class="q-btn secondary" href="/quantity-review.html#recommend">看个性化推荐</a></div>`;
   }
 
   async function init(){
@@ -112,6 +114,7 @@
       if(topic)$('topic').value=topic;
       const session=params.get('session');
       if(session)render(await api('/api/quantity/single-sessions/'+encodeURIComponent(session)));
+      else if(params.get('question'))await start();
     }catch(error){fail(error)}
   }
 

@@ -29,7 +29,11 @@ from verbal_reading_provider import (
     call_deepseek_json,
     call_deepseek_text,
 )
-from verbal_reading_recommender import recommend_original_questions
+from verbal_reading_recommender import (
+    VerbalAttempt,
+    recommend_from_history,
+    recommend_original_questions,
+)
 
 router = APIRouter(prefix="/api/verbal-reading", tags=["verbal-reading"])
 
@@ -779,6 +783,51 @@ def create_message(
         return _serialize_session(conn, session)
 
 
+def _parse_time(value: str | None) -> datetime:
+    try:
+        parsed = datetime.fromisoformat(str(value))
+    except (TypeError, ValueError):
+        return datetime.now(timezone.utc)
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def _user_history(conn, user_id: int) -> list[VerbalAttempt]:
+    """当前用户所有已交卷练习的逐题作答（用户只取自 JWT）。"""
+    rows = conn.execute(
+        """
+        SELECT i.question_id, i.is_correct, i.final_answer, i.answered_at, s.submitted_at
+        FROM verbal_attempt_items i
+        JOIN verbal_practice_sessions s ON s.id = i.session_id
+        WHERE s.user_id=? AND s.status='submitted'
+        """,
+        (user_id,),
+    ).fetchall()
+    return [
+        VerbalAttempt(
+            question_id=row["question_id"],
+            is_correct=bool(row["is_correct"]),
+            final_answer=row["final_answer"],
+            answered_at=_parse_time(row["submitted_at"] or row["answered_at"]),
+        )
+        for row in rows
+    ]
+
+
+@router.get("/recommendations")
+def get_long_term_recommendations(limit: int = 5, user: dict = Depends(require_user)):
+    """跨练习的长期薄弱推荐，不依赖 AI 诊断。"""
+    limit = max(1, min(limit, 10))
+    bank = _bank_or_unavailable()
+    with get_db() as conn:
+        history = _user_history(conn, user["user_id"])
+    result = recommend_from_history(bank, history, now=datetime.now(timezone.utc), limit=limit)
+    for item in result["items"]:
+        question = bank[item["set_id"]]["by_id"][item["question_id"]]
+        item["set_label"] = bank[item["set_id"]]["meta"].get("label", item["set_id"])
+        item["content"] = question["content"]
+    return result
+
+
 @router.get("/sessions/{session_id}/recommendations")
 def get_recommendations(session_id: str, user: dict = Depends(require_user)):
     with get_db() as conn:
@@ -817,6 +866,8 @@ def get_recommendations(session_id: str, user: dict = Depends(require_user)):
                 current_set_id=session["set_id"],
                 evidence_question_ids=evidence_ids,
                 limit=5,
+                history=_user_history(conn, user["user_id"]),
+                now=datetime.now(timezone.utc),
             )
             now = _utc_now()
             for rank, item in enumerate(recommendations, start=1):
@@ -830,7 +881,11 @@ def get_recommendations(session_id: str, user: dict = Depends(require_user)):
                         session_id,
                         user["user_id"],
                         item["question_id"],
-                        json.dumps(item["reason_tags"], ensure_ascii=False),
+                        json.dumps(
+                            item["reason_tags"]
+                            + [f"长期{tag}" for tag in item.get("long_term_tags", [])[:2]],
+                            ensure_ascii=False,
+                        ),
                         rank,
                         item["score"],
                         now,

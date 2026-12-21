@@ -1,5 +1,19 @@
 # 当前开发状态
 
+## 2026-12-21 数量关系个性化推荐（开题答辩准备）
+
+- 分支：`thesis/quantity-recommendation`（从 `main` 6281ac2 新建，未合并 `main`）。
+- 原问题：`/review-summary` 只按正确率挑出一个题型，不推荐具体题目，且忽略套题记录、小样本易误判。
+- 新增 `backend/quantity_recommender.py`：Beta 平滑掌握度 + 14 天半衰期 + 超时半分；题型优先级 =（1-掌握度）×考试价值 + 不确定性奖励；选题 = Leitner 到期错题 + 薄弱题型新题（难度随掌握度调整）+ 探索题；每题附理由。
+- 新增 `GET /api/quantity/recommendations?limit=5`（JWT 取用户）；`POST /api/quantity/single-sessions` 支持 `question_id` 精确开题。
+- 页面：`quantity-review.html` 新增“下一组该做的题”“知识点掌握度”；`quantity-single.html?question=ID` 自动打开该题。
+- 算法说明（答辩用）：`doc/QUANTITY_RECOMMENDATION.md`。
+- 已验证：`tests/test_quantity_recommender.py` 8/8（含未登录 401、A/B 隔离、精确开题）；`test_quantity_api.py` 5/5；其余 Python 测试文件逐个通过；Ruff、mypy（按 CI 参数）通过；真实启动后端注册账号→做 4 题→推荐接口与复盘页浏览器渲染、点击“做这题”打开对应题目均通过。
+- 更正：此前记录的“18 个几何测试失败、跨平台 1 项失败”是运行方式错误（需 `npm run test:geometry` 加载 three 的 loader；跨平台检查要求不在 main 分支），正确运行后 673/673、16/16 全部通过。
+- 言语阅读长期推荐：`verbal_reading_recommender.weakness_profile` 按标签统计时间衰减错误率，错题只统计用户实际选中选项的陷阱标签；新增 `GET /api/verbal-reading/recommendations`（不依赖 AI）；会话内同类推荐排除已做题并叠加长期薄弱加分；交卷报告新增“按长期记录推荐”。测试 `tests/test_verbal_long_term_recommendation.py` 8/8，原言语测试 8/8，真实后端+浏览器验证通过。
+- 截面：用户明确不恢复已删除部分、不新增需维护的功能。只修：基础截面页在 1161–1340px 宽度右栏溢出（断点 1160→1340）；圆柱“斜切必然形成椭圆”改为区分是否切到底面；圆锥“不能截出无曲线多边形”与“过顶点出三角形”矛盾，改为“四边以上无曲线图形”。8 个空间/截面页面真实浏览器打开无报错、无请求失败。
+- 未做：推荐参数未用真实数据调参；TASKS 中空间几何新功能（QDB/CSG/VISION/AUTHOR）与 ADM-6 收费扣点按用户意愿暂不开发。
+
 ## 2026-07-23 公网演示 AI 额度开关
 
 - 新增 `backend/demo_limits.py`：仅当部署环境设置 `GONTU_DEMO_MODE=1` 时启用；本机默认关闭，不影响完整本地版本。
