@@ -34,7 +34,11 @@ test('formal grading and ordinary questions are separate actions', () => {
   assert.match(page, /@click="gradeAnswer"/);
   assert.match(page, /\/api\/shenlun\/grade/);
   assert.match(page, /\/api\/shenlun\/chat/);
-  assert.match(page, /向老师提问，回复后可手动加入问题追踪/);
+  // 同一时刻只显示一个提交按钮；作答时回车不能误发成提问
+  assert.match(page, /v-if="composeMode==='grade'" @click="gradeAnswer"/);
+  assert.match(page, /v-else @click="sendMessage"/);
+  assert.doesNotMatch(page, /@keydown\.enter\.exact\.prevent="sendMessage"/);
+  assert.match(page, /if\(composeMode\.value==='grade'\|\|event\.isComposing\)return/);
   assert.match(page, /加入问题追踪/);
   assert.match(page, /historyId:d\.historyId/);
   assert.match(page, /JSON\.stringify\(\{historyId:message\.historyId\}\)/);
@@ -148,7 +152,7 @@ test('point scores render system scores, keep zero visible and escape model text
     {index: 1, point: '要点', maxScore: 2, coverage: '未覆盖', score: 0, evidence: '', suggestion: '<img src=x>'},
     {index: 2, point: '要点二', maxScore: 2, coverage: '部分', score: 1, evidence: '编造', evidenceVerified: false, suggestion: '补'},
   ]});
-  assert.match(html, />0<\/b> \/ 2 分/);
+  assert.match(html, />0<\/b><span> \/ 2 分/);
   assert.match(html, /0\/2分/);
   assert.match(html, /未能在作答中找到/);
   assert.doesNotMatch(html, /<img/);
