@@ -699,6 +699,7 @@ def _resolve_context(
                         "student_answer": row["student_answer"],
                         "word_count": row["word_count"],
                         "dimensions": grading.get("dimensions", {}),
+                        "point_score": grading.get("pointScore"),
                         "run_metadata": grading.get("runMetadata", {}),
                         "assessment_provenance": "ai_grading",
                     }

@@ -33,7 +33,14 @@ def _grading_result() -> GradingResult:
         "内容完整性": "优秀", "逻辑结构": "优秀", "语言表达": "优秀",
         "对策可行性": "优秀", "格式规范": "优秀",
     }
-    return GradingResult(dimensions=dims, overallComment="总体评价", suggestions=["a", "b", "c"])
+    return GradingResult(
+        dimensions=dims,
+        overallComment="总体评价",
+        suggestions=["a", "b", "c"],
+        pointCoverage=[
+            {"index": i, "coverage": "完全", "evidence": "作答"} for i in range(1, 6)
+        ],
+    )
 
 
 def _question_id() -> str:

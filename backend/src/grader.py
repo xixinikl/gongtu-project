@@ -14,6 +14,7 @@ from openai import OpenAI
 
 from src.models import GradingResult
 from src.prompt_builder import build_chat_prompt, build_grading_prompt
+from src.scoring import CoverageError, parse_point_coverage, score_points
 
 logger = logging.getLogger("grader")
 
@@ -22,6 +23,9 @@ API_KEY = os.getenv("LLM_API_KEY") or os.getenv("DEEPSEEK_API_KEY", "")
 BASE_URL = os.getenv("LLM_BASE_URL", "https://api.deepseek.com")
 MODEL = os.getenv("LLM_MODEL", "deepseek-flash")  # "deepseek-chat" 已于 2026-07-24 下线
 TIMEOUT = int(os.getenv("LLM_TIMEOUT", "30"))
+# 一次批改（含全部重试）的总时限，对应“单次申论批改响应时间不超过60秒”的要求。
+GRADE_DEADLINE = int(os.getenv("LLM_GRADE_DEADLINE", "55"))
+MIN_ATTEMPT_SECONDS = 5
 
 GRADING_DIMENSIONS = (
     "内容完整性",
@@ -87,8 +91,14 @@ def _nonempty_text(value: Any) -> str | None:
     return normalized or None
 
 
-def validate_grading_result(payload: Any) -> GradingResult:
-    """Validate the exact five-dimension grading contract.
+def validate_grading_result(
+    payload: Any, *, question: Any = None, student_answer: str = ""
+) -> GradingResult:
+    """Validate the grading contract and compute the score.
+
+    When ``question`` is given, every scoring point must be judged exactly
+    once and the score is always computed here from the stored point values.
+    Any score supplied by the provider is discarded.
 
     Provider JSON is flat, while the internal model nests values under
     ``dimensions``. Both shapes are accepted; every returned result is
@@ -129,10 +139,27 @@ def validate_grading_result(payload: Any) -> GradingResult:
     if any(item is None for item in normalized_suggestions):
         raise ProviderFailure("provider_invalid_output")
 
+    coverage = []
+    point_score = None
+    if question is not None:
+        points = question.referenceAnswer.scoringPoints
+        try:
+            coverage = parse_point_coverage(
+                data.get("pointCoverage"), point_count=len(points)
+            )
+            point_score = score_points(points, coverage, student_answer=student_answer)
+        except CoverageError as exc:
+            logger.warning("coverage_rejected reason=%s", exc)
+            raise ProviderFailure("provider_invalid_output") from None
+        # 「内容完整性」按得分率定级，避免等级与总分互相矛盾。
+        normalized_dimensions["内容完整性"] = point_score.completeness
+
     return GradingResult(
         dimensions=normalized_dimensions,
         overallComment=overall_comment,
         suggestions=[item for item in normalized_suggestions if item is not None],
+        pointCoverage=coverage,
+        pointScore=point_score,
     )
 
 
@@ -149,8 +176,13 @@ def _failure_from_exception(exc: Exception) -> ProviderFailure:
     return ProviderFailure("provider_unavailable")
 
 
-def _retry_provider(operation: str, call: Callable[[], T]) -> T:
-    """Retry a provider operation and expose only stable, redacted failures."""
+def _retry_provider(
+    operation: str, call: Callable[[], T], *, deadline: float | None = None
+) -> T:
+    """Retry a provider operation and expose only stable, redacted failures.
+
+    ``deadline`` is a ``time.monotonic()`` value after which no new attempt starts.
+    """
     last_failure = ProviderFailure("provider_unavailable")
     for attempt in range(1, 4):
         try:
@@ -165,15 +197,22 @@ def _retry_provider(operation: str, call: Callable[[], T]) -> T:
                 type(exc).__name__,
             )
             if attempt < 3:
-                time.sleep(2 ** (attempt - 1))
+                pause = 2 ** (attempt - 1)
+                if (
+                    deadline is not None
+                    and time.monotonic() + pause + MIN_ATTEMPT_SECONDS > deadline
+                ):
+                    break
+                time.sleep(pause)
     raise ProviderFailure(last_failure.code) from None
 
 
 def grade(question: Any, student_answer: str) -> GradingResult:
-    """Grade an answer and return only a strictly validated result."""
+    """Judge point coverage with the model, then score it in code."""
     _require_api_key()
     system_prompt, user_prompt = build_grading_prompt(question, student_answer)
     start_time = time.time()
+    deadline = time.monotonic() + GRADE_DEADLINE
 
     def run_once() -> GradingResult:
         logger.info(
@@ -181,7 +220,13 @@ def grade(question: Any, student_answer: str) -> GradingResult:
             question.id,
             len(student_answer),
         )
-        client = OpenAI(api_key=API_KEY, base_url=BASE_URL, timeout=TIMEOUT)
+        remaining = deadline - time.monotonic()
+        client = OpenAI(
+            api_key=API_KEY,
+            base_url=BASE_URL,
+            timeout=max(MIN_ATTEMPT_SECONDS, min(TIMEOUT, remaining)),
+            max_retries=0,  # 重试次数只由 _retry_provider 控制
+        )
         response = client.chat.completions.create(
             model=MODEL,
             messages=[
@@ -189,7 +234,7 @@ def grade(question: Any, student_answer: str) -> GradingResult:
                 {"role": "user", "content": user_prompt},
             ],
             temperature=0.3,
-            max_tokens=1000,
+            max_tokens=3000,  # 要点较多的公文题需要更长输出
         )
         raw_output = _response_text(response)
         logger.info(
@@ -201,9 +246,11 @@ def grade(question: Any, student_answer: str) -> GradingResult:
             data = json.loads(_extract_json(raw_output))
         except (json.JSONDecodeError, TypeError, ValueError):
             raise ProviderFailure("provider_invalid_output") from None
-        return validate_grading_result(data)
+        return validate_grading_result(
+            data, question=question, student_answer=student_answer
+        )
 
-    return _retry_provider("grade", run_once)
+    return _retry_provider("grade", run_once, deadline=deadline)
 
 
 def call_llm_api(prompt: str, system_prompt: str | None = None) -> str:

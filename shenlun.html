@@ -900,6 +900,7 @@ function formatTeacherReview(reply) {
       if (ex.overallComment || ex.dimensions || ex.suggestions) parsed = ex;
     }
     var html = '';
+    if (parsed && parsed.pointScore) html += _pointScoreHtml(parsed.pointScore);
     if (parsed && parsed.overallComment)
       html += '<div class="review-section"><strong>' + _iconScroll() + ' 总体评价：</strong><br>' + _esc(parsed.overallComment) + '</div>';
     if (parsed && parsed.dimensions) {
@@ -945,6 +946,26 @@ function formatTeacherReview(reply) {
 }
 
 
+
+// ── 要点计分：分数由后端按要点分值计算，这里只负责展示 ──
+function _pointScoreHtml(score) {
+  if (!score || !Array.isArray(score.points)) return '';
+  var colors = { '完全':'#2d8a56', '部分':'#8a6416', '未覆盖':'#c4493a' };
+  var html = '<div class="review-section"><strong>' + _iconRuler() + ' 要点得分：</strong>'
+    + '<b style="font-size:20px;color:#8a6416">' + _esc(String(Number(score.totalScore))) + '</b> / ' + _esc(String(Number(score.maxScore))) + ' 分'
+    + '<div style="font-size:12px;color:#888">系统按要点分值计算，“部分”覆盖得一半分</div>';
+  score.points.forEach(function(p) {
+    html += '<div style="margin-top:8px;padding:8px 10px;border:1px solid #e8dcc8;border-radius:8px">'
+      + '<b style="color:' + (colors[p.coverage] || '#333') + '">' + _esc(p.coverage) + '</b>　'
+      + _esc(p.index) + '. ' + _esc(p.point)
+      + '　<b>' + _esc(String(Number(p.score))) + '/' + _esc(String(Number(p.maxScore))) + '分</b>';
+    if (p.evidence) html += '<div style="font-size:13px;color:#666">你的原文：' + _esc(p.evidence)
+      + (p.evidenceVerified === false ? '（未能在作答中找到这句话，请自行核对）' : '') + '</div>';
+    if (p.suggestion) html += '<div style="font-size:13px;color:#666">怎么补：' + _esc(p.suggestion) + '</div>';
+    html += '</div>';
+  });
+  return html + '</div>';
+}
 
 function _esc(s) { return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
 

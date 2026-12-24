@@ -32,8 +32,25 @@ VALID_DIMENSIONS = {
 }
 
 
+# 5 个要点各 2 分（q3-1）时的判定：2 完全 + 1 部分 + 2 未覆盖 = 5/10 分。
+HALF_COVERED = ["完全", "完全", "部分", "未覆盖", "未覆盖"]
+
+
+def coverage_items(levels: list[str], evidence: str = "作答") -> list[dict]:
+    return [
+        {
+            "index": index,
+            "coverage": level,
+            "evidence": "" if level == "未覆盖" else evidence,
+            "suggestion": "" if level == "完全" else f"补充第{index}个要点",
+        }
+        for index, level in enumerate(levels, start=1)
+    ]
+
+
 def valid_grade(
     *,
+    coverage: list[str] | None = None,
     dimensions: dict[str, str] | None = None,
     comment: str = "总体评价",
     suggestions: list[str] | None = None,
@@ -44,6 +61,7 @@ def valid_grade(
         dimensions=values,
         overallComment=comment,
         suggestions=suggestions or ["建议一", "建议二", "建议三"],
+        pointCoverage=coverage_items(coverage or ["完全"] * 5),
     )
 
 
@@ -248,12 +266,12 @@ class ShenlunAPITests(unittest.TestCase):
             )
 
         first = valid_grade(
-            dimensions={"内容完整性": "一般"},
+            coverage=HALF_COVERED,
             comment="第一次批改",
             suggestions=["补齐要点", "分类表达", "核对题干"],
         )
         second = valid_grade(
-            dimensions={"内容完整性": "一般"},
+            coverage=HALF_COVERED,
             comment="第二次批改",
             suggestions=["继续精炼", "补全要点", "复核材料"],
         )
@@ -269,7 +287,7 @@ class ShenlunAPITests(unittest.TestCase):
                     f"shenlun-grade:{response.json()['id']}",
                 )
                 meta = response.json()["runMetadata"]
-                self.assertEqual(meta["skillVersion"], "1.1.0")
+                self.assertEqual(meta["skillVersion"], "1.2.0")
                 self.assertEqual(len(meta["skillHash"]), 64)
                 self.assertTrue(meta["model"])
                 self.assertTrue(meta["provider"])
@@ -314,13 +332,15 @@ class ShenlunAPITests(unittest.TestCase):
         self.assertTrue(all(row["module_id"] == "shenlun.review" for row in activities))
         self.assertTrue(all(row["activity_type"] == "grading" for row in activities))
         self.assertEqual(len(issues), 1)
-        self.assertEqual(issues[0]["issue_key"], "dimension:内容完整性")
-        self.assertEqual(issues[0]["evidence_count"], 2)
-        self.assertEqual(len(evidence), 2)
+        self.assertEqual(issues[0]["issue_key"], "points:q3-1")
+        self.assertIn("3个失分要点", issues[0]["user_facing_title"])
+        self.assertEqual(issues[0]["evidence_count"], 6)  # 每次批改 3 个失分要点
+        self.assertEqual(len(evidence), 6)
+        self.assertEqual({row["evidence_type"] for row in evidence}, {"lost_scoring_point"})
         self.assertEqual(
             len(tasks), 1
         )  # redo adds evidence, not a duplicate active task
-        self.assertEqual(tasks[0]["task_type"], "dimension_practice")
+        self.assertEqual(tasks[0]["task_type"], "point_review")
         self.assertEqual(tasks[0]["status"], "pending")
 
     def test_ordinary_chat_can_be_manually_tracked_with_complete_context(self):
@@ -377,6 +397,75 @@ class ShenlunAPITests(unittest.TestCase):
         self.assertEqual(
             self.client.get("/api/shenlun/mistakes", headers=self.headers_b).json(), []
         )
+
+    def test_score_is_computed_by_the_system_and_redo_resolves_lost_points(self):
+        def provider_reply(levels):
+            content = json.dumps(
+                {
+                    **VALID_DIMENSIONS,
+                    "overallComment": "总评",
+                    "suggestions": ["建议一", "建议二", "建议三"],
+                    "pointCoverage": coverage_items(levels, "调整绿化"),
+                    "totalScore": 99,  # 模型擅自给分必须被忽略
+                },
+                ensure_ascii=False,
+            )
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content=content))]
+            )
+
+        create = MagicMock(
+            side_effect=[provider_reply(HALF_COVERED), provider_reply(["完全"] * 5)]
+        )
+        client = SimpleNamespace(
+            chat=SimpleNamespace(completions=SimpleNamespace(create=create))
+        )
+        payload = {"questionId": "q3-1", "studentAnswer": "一是调整绿化。"}
+        with (
+            patch.object(grader, "API_KEY", "test-key"),
+            patch.object(grader, "OpenAI", return_value=client),
+        ):
+            first = self.post_grade(headers=self.headers_a, payload=payload)
+            self.assertEqual(first.status_code, 200, first.text)
+            score = first.json()["gradingResult"]["pointScore"]
+            self.assertEqual((score["totalScore"], score["maxScore"]), (5, 10))
+            self.assertEqual([p["score"] for p in score["points"]], [2, 2, 1, 0, 0])
+            self.assertTrue(score["points"][0]["evidenceVerified"])
+            self.assertEqual(
+                first.json()["gradingResult"]["dimensions"]["内容完整性"], "一般"
+            )
+            self.assertNotIn("totalScore", first.json()["gradingResult"])
+            second = self.post_grade(headers=self.headers_a, payload=payload)
+        self.assertEqual(second.json()["gradingResult"]["pointScore"]["totalScore"], 10)
+        with database.get_db() as conn:
+            issue = conn.execute("SELECT status FROM learning_issues_v2").fetchall()
+            task = conn.execute("SELECT status FROM learning_tasks_v2").fetchall()
+        self.assertEqual([row["status"] for row in issue], ["improved"])
+        self.assertEqual([row["status"] for row in task], ["completed"])
+
+    def test_grading_stays_inside_the_total_deadline(self):
+        clock = [0.0]
+
+        def slow_timeout(**_kwargs):
+            clock[0] += 30
+            raise TimeoutError("timed out")
+
+        create = MagicMock(side_effect=slow_timeout)
+        client = SimpleNamespace(
+            chat=SimpleNamespace(completions=SimpleNamespace(create=create))
+        )
+        with (
+            patch.object(grader, "API_KEY", "test-key"),
+            patch.object(grader, "OpenAI", return_value=client) as factory,
+            patch.object(grader.time, "monotonic", side_effect=lambda: clock[0]),
+            patch.object(grader.time, "sleep", side_effect=lambda s: clock.__setitem__(0, clock[0] + s)),
+            self.assertRaisesRegex(grader.ProviderFailure, "provider_timeout"),
+        ):
+            grader.grade(question_model(), "学生作答")
+        self.assertEqual(create.call_count, 2)
+        self.assertEqual(factory.call_args.kwargs["max_retries"], 0)
+        # 第二次尝试的超时被压缩到剩余时间：55 - 30 - 1 = 24 秒
+        self.assertEqual(factory.call_args.kwargs["timeout"], 24)
 
     def test_delete_and_clear_are_scoped_to_jwt_owner(self):
         result = valid_grade(
@@ -459,7 +548,7 @@ class ShenlunAPITests(unittest.TestCase):
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(response.json()["status"], "completed")
         self.assertEqual(response.json()["recordsReviewed"], 1)
-        self.assertEqual(response.json()["runMetadata"]["skillVersion"], "1.1.0")
+        self.assertEqual(response.json()["runMetadata"]["skillVersion"], "1.2.0")
         self.assertIn("飞扬", mocked.call_args.kwargs["system_prompt"])
 
     def test_grader_rejects_invalid_schema_and_never_returns_raw_provider_text(self):
@@ -660,7 +749,7 @@ class ShenlunAPITests(unittest.TestCase):
 
     def test_completed_grade_replays_once_and_new_key_is_an_intentional_redo(self):
         payload = {"questionId": "q3-1", "studentAnswer": "同一次正式作答"}
-        result = valid_grade(dimensions={"内容完整性": "一般"})
+        result = valid_grade(coverage=HALF_COVERED)
         provider = MagicMock(return_value=result)
         with patch.object(shenlun, "llm_grade", provider):
             first = self.post_grade(
@@ -721,7 +810,7 @@ class ShenlunAPITests(unittest.TestCase):
                 "history": 2,
                 "mistakes": 1,
                 "activities": 2,
-                "evidence": 2,
+                "evidence": 6,
                 "tasks": 1,
             },
         )

@@ -138,3 +138,19 @@ test('untrusted AI html is escaped instead of passed through', () => {
   assert.doesNotMatch(page, /if \(raw\.startsWith\('<'\)\) return raw/);
   assert.match(page, /if \(raw\.startsWith\('<'\)\) return .*_esc\(raw\)/);
 });
+
+test('point scores render system scores, keep zero visible and escape model text', () => {
+  const start = page.indexOf('function _pointScoreHtml');
+  const end = page.indexOf('// ── 古风图标 SVG');
+  const context = {_iconRuler: () => ''};
+  vm.runInNewContext(`${page.slice(start, end)}\nglobalThis.render=_pointScoreHtml;`, context);
+  const html = context.render({totalScore: 0, maxScore: 2, points: [
+    {index: 1, point: '要点', maxScore: 2, coverage: '未覆盖', score: 0, evidence: '', suggestion: '<img src=x>'},
+    {index: 2, point: '要点二', maxScore: 2, coverage: '部分', score: 1, evidence: '编造', evidenceVerified: false, suggestion: '补'},
+  ]});
+  assert.match(html, />0<\/b> \/ 2 分/);
+  assert.match(html, /0\/2分/);
+  assert.match(html, /未能在作答中找到/);
+  assert.doesNotMatch(html, /<img/);
+  assert.equal(context.render(undefined), '');
+});

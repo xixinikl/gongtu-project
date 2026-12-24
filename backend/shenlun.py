@@ -340,6 +340,123 @@ def _run_metadata() -> dict[str, str]:
     }
 
 
+def _lost_points(point_score: dict) -> list[dict]:
+    """未拿满分的要点，即「部分」和「未覆盖」。"""
+    return [
+        item for item in point_score.get("points", []) if item["score"] < item["maxScore"]
+    ]
+
+
+def _record_lost_points(
+    conn,
+    *,
+    activity_id: str,
+    record_id: str,
+    user_id: int,
+    question: dict,
+    point_score: dict,
+    now: str,
+) -> None:
+    """按题目追踪失分要点；重做后全部补齐时，把问题标记为已改善。"""
+    if not point_score:
+        return
+    lost = _lost_points(point_score)
+    issue_key = f"points:{question['id']}"
+    existing = conn.execute(
+        """SELECT id FROM learning_issues_v2
+           WHERE user_id=? AND module_id='shenlun.review' AND issue_key=?""",
+        (user_id, issue_key),
+    ).fetchone()
+    if not lost:
+        if existing:
+            conn.execute(
+                """UPDATE learning_issues_v2
+                   SET status='improved',last_seen_at=?,updated_at=?
+                   WHERE id=? AND user_id=?""",
+                (now, now, existing["id"], user_id),
+            )
+            conn.execute(
+                """UPDATE learning_tasks_v2
+                   SET status='completed',completed_at=?,updated_at=?
+                   WHERE user_id=? AND issue_id=? AND status IN ('pending','in_progress')""",
+                (now, now, user_id, existing["id"]),
+            )
+        return
+
+    title = f"《{question['title']}》有{len(lost)}个失分要点"
+    confidence = 0.9 if point_score["scoreRate"] < 0.4 else 0.7
+    issue_id = existing["id"] if existing else str(uuid.uuid4())
+    if existing:
+        conn.execute(
+            """UPDATE learning_issues_v2
+               SET user_facing_title=?,internal_confidence=?,status='training',
+                   last_seen_at=?,updated_at=?
+               WHERE id=? AND user_id=?""",
+            (title, confidence, now, now, issue_id, user_id),
+        )
+    else:
+        conn.execute(
+            """INSERT INTO learning_issues_v2
+               (id,user_id,module_id,issue_key,user_facing_title,internal_confidence,
+                evidence_count,status,first_seen_at,last_seen_at,created_at,updated_at)
+               VALUES(?,?,'shenlun.review',?,?,?,0,'training',?,?,?,?)""",
+            (issue_id, user_id, issue_key, title, confidence, now, now, now, now),
+        )
+    for item in lost:
+        conn.execute(
+            """INSERT INTO learning_issue_evidence_v2
+               (issue_id,user_id,activity_id,item_id,evidence_type,evidence_json,created_at)
+               VALUES(?,?,?,?,'lost_scoring_point',?,?)""",
+            (
+                issue_id,
+                user_id,
+                activity_id,
+                f"{question['id']}#{item['index']}",
+                json.dumps(
+                    {
+                        "record_id": record_id,
+                        "point": item["point"],
+                        "coverage": item["coverage"],
+                        "score": item["score"],
+                        "max_score": item["maxScore"],
+                        "suggestion": item["suggestion"],
+                    },
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                ),
+                now,
+            ),
+        )
+    conn.execute(
+        """UPDATE learning_issues_v2 SET evidence_count=(
+               SELECT COUNT(*) FROM learning_issue_evidence_v2
+               WHERE issue_id=? AND user_id=?
+           ) WHERE id=? AND user_id=?""",
+        (issue_id, user_id, issue_id, user_id),
+    )
+    task_title = f"重做《{question['title']}》，补齐{len(lost)}个失分要点"
+    active_task = conn.execute(
+        """SELECT id FROM learning_tasks_v2
+           WHERE user_id=? AND module_id='shenlun.review' AND issue_id=?
+             AND status IN ('pending','in_progress') LIMIT 1""",
+        (user_id, issue_id),
+    ).fetchone()
+    if active_task:
+        conn.execute(
+            """UPDATE learning_tasks_v2 SET title=?,target_count=?,updated_at=?
+               WHERE id=? AND user_id=?""",
+            (task_title, len(lost), now, active_task["id"], user_id),
+        )
+    else:
+        conn.execute(
+            """INSERT INTO learning_tasks_v2
+               (id,user_id,module_id,issue_id,task_type,title,target_count,status,
+                result_json,created_at,updated_at)
+               VALUES(?,?,'shenlun.review',?,'point_review',?,?,'pending','{}',?,?)""",
+            (str(uuid.uuid4()), user_id, issue_id, task_title, len(lost), now, now),
+        )
+
+
 def _record_unified_grade(
     conn,
     *,
@@ -356,11 +473,14 @@ def _record_unified_grade(
     dimensions = grading_result.get("dimensions") or {}
     if not isinstance(dimensions, dict):
         dimensions = {}
+    point_score = grading_result.get("pointScore") or {}
     summary = {
         "question_title": question["title"],
         "question_type": question["type"],
         "word_count": word_count,
         "dimensions": dimensions,
+        "total_score": point_score.get("totalScore"),
+        "max_score": point_score.get("maxScore"),
         "run_metadata": grading_result.get("runMetadata", {}),
     }
     conn.execute(
@@ -380,7 +500,19 @@ def _record_unified_grade(
         ),
     )
 
+    _record_lost_points(
+        conn,
+        activity_id=activity_id,
+        record_id=record_id,
+        user_id=user_id,
+        question=question,
+        point_score=point_score,
+        now=now,
+    )
+
     for dimension, raw_rating in dimensions.items():
+        if dimension == "内容完整性" and point_score:
+            continue  # 已按具体失分要点追踪，不再重复记录笼统的维度问题
         rating = str(raw_rating).strip()
         if "较差" in rating:
             rating_level = "较差"
@@ -547,7 +679,7 @@ async def get_question_detail(qid: str, request: Request):
 
 @router.post("/grade")
 async def grade_answer(req: GradingRequest, request: Request):
-    """提交作答进行 AI 批改（真实 LLM 5维度诊断）。"""
+    """提交作答批改：大模型判断要点覆盖并诊断，系统按要点分值计算得分。"""
     user = await _require_user(request)
     user_id = user["user_id"]
     enforce_ai_limit(request, user_id)
@@ -588,7 +720,9 @@ async def grade_answer(req: GradingRequest, request: Request):
     consume_ai_credit(user_id, feature="shenlun_grade")
     try:
         result = validate_grading_result(
-            await asyncio.to_thread(llm_grade, question_obj, req.studentAnswer)
+            await asyncio.to_thread(llm_grade, question_obj, req.studentAnswer),
+            question=question_obj,
+            student_answer=req.studentAnswer,
         )
         grading_result = result.model_dump()
         grading_result["runMetadata"] = _run_metadata()
@@ -1029,6 +1163,15 @@ async def analyze_weakness(request: Request):
             if not isinstance(gd, dict) or gd.get("recordType") != "grading":
                 continue
             reply_text = gd.get("overallComment", "")[:200]
+            score = gd.get("pointScore")
+            if score:
+                missed = "；".join(
+                    f"{item['point']}（{item['coverage']}）" for item in _lost_points(score)
+                )
+                reply_text += (
+                    f"\n得分: {score['totalScore']:g}/{score['maxScore']:g}"
+                    f"\n失分要点: {missed or '无'}"
+                )
         except Exception:
             continue
         texts.append(

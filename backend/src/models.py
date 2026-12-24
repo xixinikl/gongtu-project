@@ -45,11 +45,42 @@ class GradingRequest(BaseModel):
     studentAnswer: str
 
 
+class PointCoverage(BaseModel):
+    """大模型对单个评分要点的判定（不含分数）。"""
+    index: int        # 从 1 开始，对应题目评分要点的顺序
+    coverage: str     # 完全 / 部分 / 未覆盖
+    evidence: str = ""    # 考生作答中的原文依据
+    suggestion: str = ""  # 部分或未覆盖时的修改建议
+
+
+class PointResult(BaseModel):
+    """单个评分要点的得分，由程序计算。"""
+    index: int
+    point: str
+    maxScore: float
+    coverage: str
+    score: float
+    evidence: str = ""
+    evidenceVerified: Optional[bool] = None  # 依据是否能在作答原文中找到
+    suggestion: str = ""
+
+
+class PointScore(BaseModel):
+    """整道题的要点计分结果，由程序计算。"""
+    totalScore: float
+    maxScore: float
+    scoreRate: float
+    completeness: str
+    points: list[PointResult]
+
+
 class GradingResult(BaseModel):
-    """5-dimension grading result."""
+    """5维度诊断 + 要点覆盖判定；总分只存在于程序计算的 pointScore 中。"""
     dimensions: dict[str, Optional[str]]  # e.g. {"内容完整性": "优秀", ...}
     overallComment: str
     suggestions: list[str]
+    pointCoverage: list[PointCoverage] = []
+    pointScore: Optional[PointScore] = None  # 升级前的历史记录没有该字段
 
 
 class HistoryRecord(BaseModel):
